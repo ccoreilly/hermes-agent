@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 
 from html import escape as _html_escape
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Set, cast
 
 from agent.i18n import t
 from gateway.platforms.base import approval_expired_text, approval_kind_scope, ea_t
@@ -325,6 +325,11 @@ def _resolve_max_message_length(config) -> int:
 from hermes_constants import get_hermes_dir as _get_hermes_dir, mkdir_under_hermes_home, named_profile_home
 
 _STARTUP_GRACE_SECONDS = 5  # ignore messages older than this many seconds before startup
+# Undecryptable inbound events (#undecryptable): wait out the decryption pass that shares the sync
+# batch, tell the room once per event, and stop after this many notices per window per room.
+_UNDECRYPTABLE_GRACE_SECONDS = 1.5
+_UNDECRYPTABLE_NOTICE_WINDOW = 300.0
+_UNDECRYPTABLE_NOTICE_LIMIT = 3
 
 _OUTBOUND_MENTION_RE = re.compile(r"(?<![\w/])(@[0-9A-Za-z._=/-]+:[0-9A-Za-z.-]+(?::\d+)?)")
 
@@ -691,6 +696,7 @@ class MatrixAdapter(BasePlatformAdapter):
         self._processed_events_set: set = set()
         # Rooms already warned for dropping encrypted events this process lifetime (#131778).
         self._warned_encrypted_drop_rooms: set[str] = set()
+        self._undecryptable_notices: dict[str, list[float]] = {}
         self._threads = ThreadParticipationTracker("matrix")  # require_mention bypass
         self._parked_voices = ParkedVoices()  # unmentioned voice awaiting a bare @mention
         self._require_mention: bool = self._parse_require_mention(config)
@@ -1185,6 +1191,8 @@ class MatrixAdapter(BasePlatformAdapter):
         from mautrix.client.dispatcher import MembershipEventDispatcher
         client.add_dispatcher(MembershipEventDispatcher)  # without this INVITE never fires
         client.add_event_handler(EventType.ROOM_MESSAGE, self._on_room_message, wait_sync=True)
+        client.add_event_handler(
+            cast(Any, EventType.ROOM_ENCRYPTED), self._on_undecryptable_event, wait_sync=True)
         client.add_event_handler(EventType.REACTION, self._on_reaction, wait_sync=True)
         client.add_event_handler(IntEvt.INVITE, self._on_invite, wait_sync=True)
         self._startup_ts = time.time()
@@ -1860,6 +1868,52 @@ class MatrixAdapter(BasePlatformAdapter):
                 "the startup grace filter to silently discard every incoming message. Run "
                 "`timedatectl set-ntp true` (or sync NTP) and restart the bot.", self._late_grace_drops, skew)
             self._clock_skew_warned = True
+
+    async def _on_undecryptable_event(self, event: Any) -> None:
+        """Tell the room when an inbound encrypted event could not be decrypted (#undecryptable).
+
+        mautrix drops a ``DecryptionError`` event with one ``Failed to decrypt <id>`` WARNING and
+        returns (``client/encryption_manager.py``), so the agent never sees it: a voice note whose
+        Megolm session was never shared simply vanishes, and the user has nothing to resend from
+        because their client thinks it was delivered. This handler replaces that silent drop with a
+        visible, rate-limited notice naming the event, so the sender can resend it.
+
+        It fires for *every* ``m.room.encrypted`` event — including ones mautrix decrypts fine — so
+        health and dedupe decisions come from the crypto store, not from the dispatch order.
+        """
+        room_id = str(getattr(event, "room_id", ""))
+        sender = str(getattr(event, "sender", ""))
+        event_id = str(getattr(event, "event_id", ""))
+        if not event_id or self._is_self_sender(sender) or self._is_system_or_bridge_sender(sender):
+            return
+        if not await self._is_allowed_matrix_room_event(room_id):
+            return
+        if self._is_duplicate_event(event_id):
+            return
+        # Grace delay: the decryption pass and this handler are dispatched from the same sync batch,
+        # usually in that order but not guaranteed. A short pause lets the normal path win first.
+        await asyncio.sleep(_UNDECRYPTABLE_GRACE_SECONDS)
+        if await self._event_decrypted(event):
+            return
+        now = time.monotonic()
+        recent = [ts for ts in self._undecryptable_notices.get(room_id, []) if now - ts < _UNDECRYPTABLE_NOTICE_WINDOW]
+        logger.warning(
+            "Matrix: could not decrypt %s from %s in %s — telling the room to resend", event_id, sender, room_id)
+        if len(recent) >= _UNDECRYPTABLE_NOTICE_LIMIT:
+            # Still logged, but a backlog of unrecoverable events must not become a message storm.
+            self._undecryptable_notices[room_id] = recent
+            return
+        self._undecryptable_notices[room_id] = [*recent, now]
+        await self.send(room_id, t("platform.matrix.undecryptable_notice"))
+
+    async def _event_decrypted(self, event: Any) -> bool:
+        """True when megolm marks *event* as successfully decrypted (it failed when dispatch began)."""
+        crypto = getattr(self._client, "crypto", None)
+        try:
+            decrypted = await getattr(crypto, "decrypt_megolm_event")(event)
+        except Exception:
+            return False
+        return decrypted is not None
 
     async def _on_room_message(self, event: Any) -> None:
         room_id = str(getattr(event, "room_id", ""))

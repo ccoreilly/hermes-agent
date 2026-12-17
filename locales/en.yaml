@@ -1544,6 +1544,7 @@ platform:
   matrix:
     handoff:
       default_name: "Hermes session"
+    undecryptable_notice: "I saw a message here but couldn't decrypt it — the encryption key for it never reached me, so I never received its contents. Please send it again; a resend normally carries a fresh key."
     media:
       image_download_failed: "I couldn't download and upload the image to Matrix. The source URL was not shown because it may contain private tokens."
     approval:
